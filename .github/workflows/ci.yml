@@ -16,7 +16,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates git make gcc libc6-dev linux-headers-generic sparse shellcheck patch perl kmod bc
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Checks and tests
         run: |
           KDIR=$(ls -d /lib/modules/7.0.*/build | sort -V | tail -1) tools/check.sh
