@@ -1,0 +1,13 @@
+name: Hardware report
+description: Tell how it behaves, or could behave, on your machine
+labels: [hardware]
+body:
+  - type: input
+    attributes: {label: Model, description: "cat /sys/class/dmi/id/product_name"}
+    validations: {required: true}
+  - type: input
+    attributes: {label: Distribution and kernel}
+    validations: {required: true}
+  - type: textarea
+    attributes: {label: Results, description: What you tried and what you saw}
+    validations: {required: true}

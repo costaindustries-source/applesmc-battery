@@ -1,0 +1,15 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: input
+    attributes: {label: Model, description: "cat /sys/class/dmi/id/product_name"}
+    validations: {required: true}
+  - type: input
+    attributes: {label: Distribution and kernel, description: "uname -r"}
+    validations: {required: true}
+  - type: textarea
+    attributes: {label: What happened and what you expected}
+    validations: {required: true}
+  - type: textarea
+    attributes: {label: Log lines, description: "journalctl -k | grep applesmc (remove MAC and IP addresses)", render: text}

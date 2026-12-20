@@ -1,0 +1,128 @@
+--- a/drivers/hwmon/applesmc.c
++++ b/drivers/hwmon/applesmc.c
+@@ -69,6 +69,13 @@
+ #define MOTION_SENSOR_Z_KEY	"MO_Z" /* r-o sp78 (2 bytes) */
+ #define MOTION_SENSOR_KEY	"MOCN" /* r/w ui16 */
+ 
++#define CHARGE_LIMIT_KEY	"BCLM" /* r-w ui8, percent */
++#define CHARGE_LIMIT_TYPE	"ui8 "
++#define CHARGE_LIMIT_MODEL	"MacBookAir7,2"
++#define CHARGE_LIMIT_MIN	50
++#define CHARGE_LIMIT_MAX	100
++#define SMC_FLAG_WRITE		0x40
++
+ #define FANS_COUNT		"FNum" /* r-o ui8 */
+ #define FANS_MANUAL		"FS! " /* r-w ui16 */
+ #define FAN_ID_FMT		"F%dID" /* r-o char[16] */
+@@ -1270,6 +1277,94 @@
+ 	destroy_workqueue(applesmc_led_wq);
+ }
+ 
++static ssize_t charge_limit_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	u8 val;
++	int ret;
++
++	ret = applesmc_read_key(CHARGE_LIMIT_KEY, &val, 1);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%u\n", val);
++}
++
++static ssize_t charge_limit_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	u8 val, check;
++	int ret, i;
++
++	ret = kstrtou8(buf, 10, &val);
++	if (ret)
++		return ret;
++	if (val < CHARGE_LIMIT_MIN || val > CHARGE_LIMIT_MAX)
++		return -EINVAL;
++
++	ret = applesmc_write_key(CHARGE_LIMIT_KEY, &val, 1);
++	if (ret)
++		return ret;
++
++	/* The SMC may ignore a write without reporting it: read it back. */
++	for (i = 0; i < 5; i++) {
++		msleep(20);
++		ret = applesmc_read_key(CHARGE_LIMIT_KEY, &check, 1);
++		if (ret)
++			return ret;
++		if (check == val) {
++			pr_info("charge limit set to %u%%\n", val);
++			return count;
++		}
++	}
++
++	pr_warn("charge limit: wrote %u, SMC reports %u\n", val, check);
++	return -EIO;
++}
++
++static DEVICE_ATTR_RW(charge_limit);
++static bool has_charge_limit;
++
++/* Optional feature: a failure here must never stop the driver. */
++static void applesmc_create_charge_limit(void)
++{
++	const struct applesmc_entry *entry;
++	int ret;
++
++	if (!dmi_match(DMI_PRODUCT_NAME, CHARGE_LIMIT_MODEL))
++		return;
++
++	entry = applesmc_get_entry_by_key(CHARGE_LIMIT_KEY);
++	if (IS_ERR(entry)) {
++		pr_warn("charge limit: key not available (%ld)\n",
++			PTR_ERR(entry));
++		return;
++	}
++	if (entry->len != 1 || strcmp(entry->type, CHARGE_LIMIT_TYPE) ||
++	    !(entry->flags & SMC_FLAG_WRITE)) {
++		pr_warn("charge limit: unexpected key (len=%u type=%s flags=0x%02x)\n",
++			entry->len, entry->type, entry->flags);
++		return;
++	}
++
++	ret = device_create_file(&pdev->dev, &dev_attr_charge_limit);
++	if (ret) {
++		pr_warn("charge limit: cannot create file (%d)\n", ret);
++		return;
++	}
++	has_charge_limit = true;
++	pr_info("charge limit available\n");
++}
++
++static void applesmc_release_charge_limit(void)
++{
++	if (!has_charge_limit)
++		return;
++	device_remove_file(&pdev->dev, &dev_attr_charge_limit);
++	has_charge_limit = false;
++}
++
+ static int applesmc_dmi_match(const struct dmi_system_id *id)
+ {
+ 	return 1;
+@@ -1373,6 +1468,8 @@
+ 		goto out_light_ledclass;
+ 	}
+ 
++	applesmc_create_charge_limit();
++
+ 	return 0;
+ 
+ out_light_ledclass:
+@@ -1402,6 +1499,7 @@
+ 
+ static void __exit applesmc_exit(void)
+ {
++	applesmc_release_charge_limit();
+ 	hwmon_device_unregister(hwmon_dev);
+ 	applesmc_release_key_backlight();
+ 	applesmc_release_light_sensor();

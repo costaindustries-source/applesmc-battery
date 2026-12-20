@@ -1,0 +1,373 @@
+--- a/drivers/hwmon/applesmc.c
++++ b/drivers/hwmon/applesmc.c
+@@ -34,7 +34,9 @@
+ #include <linux/err.h>
+ #include <linux/bits.h>
+ #include <linux/jiffies.h>
++#include <linux/notifier.h>
+ #include <linux/power_supply.h>
++#include <linux/string_choices.h>
+ 
+ /* data port used by Apple SMC */
+ #define APPLESMC_DATA_PORT	0x300
+@@ -84,6 +86,8 @@
+ #define DISCHARGE_MIN_UV	7200000	/* 3.6 V per cell, two cells */
+ #define DISCHARGE_MAX_TEMP	450	/* tenths of a degree Celsius */
+ #define DISCHARGE_POLL		(5 * HZ)
++#define AUTO_MARGIN		3	/* percent above the limit */
++#define AUTO_DELAY		(2 * HZ)
+ #define DISCHARGE_STALL		(20 * 60 * HZ)
+ #define DISCHARGE_MAX_TIME	(12 * 60 * 60 * HZ)
+ 
+@@ -700,11 +704,14 @@
+ 	return 0;
+ }
+ 
++static void auto_discharge_kick(void);
++
+ /* Synchronize device with memorized backlight state */
+ static int applesmc_pm_resume(struct device *dev)
+ {
+ 	if (smcreg.has_key_backlight)
+ 		applesmc_write_key(BACKLIGHT_KEY, backlight_state, 2);
++	auto_discharge_kick();
+ 	return 0;
+ }
+ 
+@@ -716,15 +723,18 @@
+ }
+ 
+ static int discharge_stop(const char *reason);
++static void auto_discharge_cancel(void);
+ 
+ /* Never sleep or power off with the charger disabled. */
+ static int applesmc_pm_suspend(struct device *dev)
+ {
++	auto_discharge_cancel();
+ 	return discharge_stop("suspend");
+ }
+ 
+ static void applesmc_shutdown(struct platform_device *dev)
+ {
++	auto_discharge_cancel();
+ 	discharge_stop("shutdown");
+ }
+ 
+@@ -1305,30 +1315,17 @@
+ 	destroy_workqueue(applesmc_led_wq);
+ }
+ 
+-static ssize_t charge_limit_show(struct device *dev,
+-				 struct device_attribute *attr, char *buf)
++static int charge_limit_get(u8 *val)
+ {
+-	u8 val;
+-	int ret;
+-
+-	ret = applesmc_read_key(CHARGE_LIMIT_KEY, &val, 1);
+-	if (ret)
+-		return ret;
+-
+-	return sysfs_emit(buf, "%u\n", val);
++	return applesmc_read_key(CHARGE_LIMIT_KEY, val, 1);
+ }
+ 
+-static ssize_t charge_limit_store(struct device *dev,
+-				  struct device_attribute *attr,
+-				  const char *buf, size_t count)
++static int charge_limit_set(int limit)
+ {
+-	u8 val, check;
++	u8 val = limit, check;
+ 	int ret, i;
+ 
+-	ret = kstrtou8(buf, 10, &val);
+-	if (ret)
+-		return ret;
+-	if (val < CHARGE_LIMIT_MIN || val > CHARGE_LIMIT_MAX)
++	if (limit < CHARGE_LIMIT_MIN || limit > CHARGE_LIMIT_MAX)
+ 		return -EINVAL;
+ 
+ 	ret = applesmc_write_key(CHARGE_LIMIT_KEY, &val, 1);
+@@ -1343,7 +1340,8 @@
+ 			return ret;
+ 		if (check == val) {
+ 			pr_info("charge limit set to %u%%\n", val);
+-			return count;
++			auto_discharge_kick();
++			return 0;
+ 		}
+ 	}
+ 
+@@ -1351,6 +1349,32 @@
+ 	return -EIO;
+ }
+ 
++static ssize_t charge_limit_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	u8 val;
++	int ret;
++
++	ret = charge_limit_get(&val);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%u\n", val);
++}
++
++static ssize_t charge_limit_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	u8 val;
++	int ret;
++
++	ret = kstrtou8(buf, 10, &val);
++	if (!ret)
++		ret = charge_limit_set(val);
++	return ret ? ret : count;
++}
++
+ /* --- forced discharge: begin --- */
+ 
+ /*
+@@ -1391,7 +1415,8 @@
+ 	union power_supply_propval val;
+ 	int ret;
+ 
+-	ret = power_supply_get_property(psy, psp, &val);
++	/* "direct": the lock on extensions may already be held */
++	ret = power_supply_get_property_direct(psy, psp, &val);
+ 	if (!ret)
+ 		*out = val.intval;
+ 	return ret;
+@@ -1489,6 +1514,11 @@
+ 	int ret;
+ 
+ 	mutex_lock(&discharge_lock);
++	/* a failed stop has precedence: the charger must come back first */
++	if (discharge_stopping) {
++		ret = -EBUSY;
++		goto out;
++	}
+ 	reason = discharge_check(target, &charge);
+ 	if (reason) {
+ 		pr_info("discharge not started: %s\n", reason);
+@@ -1551,12 +1581,170 @@
+ 	return ret ? ret : count;
+ }
+ 
++/*
++ * Automatic discharge: a limit does not bring a full battery down, so when one
++ * is set start a discharge to it. It runs from a work item because the request
++ * may come with power supply locks held.
++ */
++static bool auto_discharge;
++module_param(auto_discharge, bool, 0644);
++MODULE_PARM_DESC(auto_discharge,
++		 "Discharge to the charge limit when the battery is above it");
++
++static bool has_discharge;
++
++static void auto_work_fn(struct work_struct *work)
++{
++	int charge;
++	u8 limit;
++
++	if (charge_limit_get(&limit))
++		return;
++
++	if (limit >= CHARGE_LIMIT_MAX) {
++		discharge_stop("no limit");
++		return;
++	}
++
++	/* the margin avoids a discharge for every small difference */
++	if (READ_ONCE(auto_discharge) && limit >= DISCHARGE_MIN &&
++	    limit + AUTO_MARGIN <= DISCHARGE_MAX &&
++	    !discharge_check(limit + AUTO_MARGIN, &charge))
++		discharge_start(limit);
++}
++
++static DECLARE_DELAYED_WORK(auto_work, auto_work_fn);
++
++static void auto_discharge_kick(void)
++{
++	if (has_discharge)
++		mod_delayed_work(system_percpu_wq, &auto_work, AUTO_DELAY);
++}
++
++static void auto_discharge_cancel(void)
++{
++	cancel_delayed_work_sync(&auto_work);
++}
++
+ /* --- forced discharge: end --- */
+ 
++/*
++ * Standard interface: add charge_control_end_threshold to the battery, which
++ * belongs to another driver. This is what UPower and the desktop look for.
++ */
++static const enum power_supply_property battery_ext_props[] = {
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++};
++
++static int battery_ext_get(struct power_supply *psy,
++			   const struct power_supply_ext *ext, void *data,
++			   enum power_supply_property psp,
++			   union power_supply_propval *val)
++{
++	u8 limit;
++	int ret;
++
++	ret = charge_limit_get(&limit);
++	if (!ret)
++		val->intval = limit;
++	return ret;
++}
++
++static int battery_ext_set(struct power_supply *psy,
++			   const struct power_supply_ext *ext, void *data,
++			   enum power_supply_property psp,
++			   const union power_supply_propval *val)
++{
++	return charge_limit_set(val->intval);
++}
++
++static int battery_ext_writeable(struct power_supply *psy,
++				 const struct power_supply_ext *ext, void *data,
++				 enum power_supply_property psp)
++{
++	return 1;
++}
++
++static const struct power_supply_ext battery_ext = {
++	.name			= "applesmc",
++	.properties		= battery_ext_props,
++	.num_properties		= ARRAY_SIZE(battery_ext_props),
++	.get_property		= battery_ext_get,
++	.set_property		= battery_ext_set,
++	.property_is_writeable	= battery_ext_writeable,
++};
++
++static bool battery_ext_attached;
++
++/* The battery may appear later, or be registered again: -EEXIST is normal. */
++static void battery_attach_fn(struct work_struct *work)
++{
++	struct power_supply *psy;
++	int ret;
++
++	psy = power_supply_get_by_name("BAT0");
++	if (!psy)
++		return;
++	ret = power_supply_register_extension(psy, &battery_ext, &pdev->dev,
++					      NULL);
++	power_supply_put(psy);
++
++	if (!ret) {
++		battery_ext_attached = true;
++		pr_info("charge limit added to BAT0\n");
++		auto_discharge_kick();
++	} else if (ret != -EEXIST) {
++		pr_warn("charge limit: cannot extend BAT0 (%d)\n", ret);
++	}
++}
++
++static DECLARE_WORK(battery_attach_work, battery_attach_fn);
++
++static int battery_notify(struct notifier_block *nb, unsigned long event,
++			  void *data)
++{
++	struct power_supply *psy = data;
++
++	if (event == PSY_EVENT_PROP_CHANGED && !strcmp(psy->desc->name, "BAT0"))
++		schedule_work(&battery_attach_work);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block battery_nb = {
++	.notifier_call = battery_notify,
++};
++
++static bool battery_nb_registered;
++
++static void battery_ext_init(void)
++{
++	if (!power_supply_reg_notifier(&battery_nb))
++		battery_nb_registered = true;
++	schedule_work(&battery_attach_work);
++}
++
++static void battery_ext_exit(void)
++{
++	struct power_supply *psy;
++
++	if (battery_nb_registered)
++		power_supply_unreg_notifier(&battery_nb);
++	battery_nb_registered = false;
++	cancel_work_sync(&battery_attach_work);
++
++	if (!battery_ext_attached)
++		return;
++	psy = power_supply_get_by_name("BAT0");
++	if (psy) {
++		power_supply_unregister_extension(psy, &battery_ext);
++		power_supply_put(psy);
++	}
++	battery_ext_attached = false;
++}
++
+ static DEVICE_ATTR_RW(charge_limit);
+ static DEVICE_ATTR_RW(discharge_to);
+ static bool has_charge_limit;
+-static bool has_discharge;
+ 
+ static bool applesmc_key_is_rw_u8(const char *key)
+ {
+@@ -1564,7 +1752,7 @@
+ 
+ 	entry = applesmc_get_entry_by_key(key);
+ 	if (IS_ERR(entry)) {
+-		pr_warn("%s: key not available (%ld)\n", key, PTR_ERR(entry));
++		pr_warn("%s: key not available (%pe)\n", key, entry);
+ 		return false;
+ 	}
+ 	if (entry->len != 1 || strcmp(entry->type, CHARGE_LIMIT_TYPE) ||
+@@ -1607,22 +1795,28 @@
+ 			has_discharge = true;
+ 	}
+ 
++	if (has_charge_limit)
++		battery_ext_init();
++
+ 	pr_info("charge limit: %s, discharge: %s\n",
+-		has_charge_limit ? "yes" : "no", has_discharge ? "yes" : "no");
++		str_yes_no(has_charge_limit), str_yes_no(has_discharge));
+ }
+ 
+ static void applesmc_release_charge_limit(void)
+ {
++	/* no new requests */
++	if (has_charge_limit) {
++		battery_ext_exit();
++		device_remove_file(&pdev->dev, &dev_attr_charge_limit);
++		has_charge_limit = false;
++	}
++	/* then the charger back, then no more work */
+ 	if (has_discharge) {
+-		/* no new requests, then charger back, then no more work */
+ 		device_remove_file(&pdev->dev, &dev_attr_discharge_to);
++		has_discharge = false;
++		auto_discharge_cancel();
+ 		discharge_stop("driver unload");
+ 		cancel_delayed_work_sync(&discharge_work);
+-		has_discharge = false;
+-	}
+-	if (has_charge_limit) {
+-		device_remove_file(&pdev->dev, &dev_attr_charge_limit);
+-		has_charge_limit = false;
+ 	}
+ }
+ 

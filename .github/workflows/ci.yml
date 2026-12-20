@@ -1,0 +1,22 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git make gcc libc6-dev linux-headers-generic sparse shellcheck patch perl kmod bc
+      - uses: actions/checkout@v5
+      - name: Checks and tests
+        run: |
+          KDIR=$(ls -d /lib/modules/7.0.*/build | sort -V | tail -1) tools/check.sh

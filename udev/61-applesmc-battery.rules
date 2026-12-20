@@ -1,0 +1,3 @@
+# UPower offers "preserve battery health" only if CHARGE_LIMIT is set.
+# "_" = no start threshold (this Mac has none), 80 = stop charging at 80%.
+ACTION!="remove", SUBSYSTEM=="power_supply", KERNEL=="BAT0", ATTR{charge_control_end_threshold}!="", ENV{CHARGE_LIMIT}="_,80"
