@@ -19,6 +19,8 @@ in**. It is a small patch to the kernel's own `applesmc` driver, built with DKMS
 - Charge limit stored in the SMC (`BCLM`): kept after reboot and power-off.
 - Standard `charge_control_end_threshold` on `BAT0`, so UPower and GNOME can
   offer the option in *Settings > Power* (80% when preserving, 100% otherwise).
+- Charger LED that follows the limit (`BFCL`): green when the charge is within 5
+  points of it, instead of amber for ever.
 - Optional discharge to a target while the charger stays connected (`ACEN`),
   supervised by the driver itself.
 
@@ -40,11 +42,18 @@ sudo tools/install.sh install
 sudo reboot
 ```
 
+To upgrade, run the same `install` from the new version, then reboot. If anything
+fails, the version already installed stays in place.
+
 Remove it (limit back to 100%, stock driver restored), then reboot:
 
 ```sh
 sudo tools/install.sh remove
 ```
+
+Do this from a kernel that is running this driver: the limit is stored in the SMC
+and only this driver can reset it. Otherwise the script stops and removes nothing
+(`remove --keep-limit` goes on and leaves the limit active).
 
 ## Use
 
@@ -69,18 +78,26 @@ that may be closed or crash. The charger comes back when:
 
 - the target is reached;
 - the battery is too hot, its voltage is too low, or it cannot be read;
+- no reading changes for 2 minutes: the kernel's battery driver on this Mac
+  repeats the last values when it cannot read new ones;
 - the charge does not go down for 20 minutes, or 12 hours have passed;
+- the charger is disconnected;
 - the system suspends or shuts down, or the driver is unloaded.
 
 Every write to the SMC is read back. If the charger cannot be re-enabled, the
-driver keeps trying and refuses to suspend.
+driver keeps trying and refuses to suspend. It cannot refuse a shutdown or being
+unloaded: there it insists for about 5 seconds, then logs an error and gives up.
+When it loads, it brings back a charger that was left disabled.
+
+Without a charger connected none of this applies: the SMC reports it as disabled
+and turns it on again by itself when it is connected (measured on one Mac).
 
 **Known risk:** if the whole system freezes during a discharge, the driver cannot
 re-enable the charger. Whether a forced power-off resets it is not known.
 
 ## What has been tested
 
-MacBookAir7,2, Ubuntu 26.04, kernel 7.0.0-48-generic. One machine, one day.
+One MacBookAir7,2, Ubuntu 26.04, kernels 7.0.0-48 and 7.0.0-56.
 
 | | Result |
 |---|---|
@@ -88,11 +105,16 @@ MacBookAir7,2, Ubuntu 26.04, kernel 7.0.0-48-generic. One machine, one day.
 | Charging stops with the limit set | Passed, but the stop point did not match the percentage reported by the battery (85.6% with limit 90) |
 | Limit kept after reboot, power-off, suspend | Passed with the stock driver loaded |
 | GNOME option: preserve and maximum charge | Passed |
-| DKMS install and reboot | Passed |
+| DKMS install, reboot, automatic rebuild for a 7.0 kernel update | Passed |
 | Forced discharge | Works. A longer run stopped early through the low-voltage safeguard, so reaching a target has **not** been observed |
+| Driver unloaded during a discharge | Passed, the charger came back |
+| Recovery from SMC errors, or from a charger found disabled at load | Simulation only |
 | Automatic discharge | Simulation only |
-| Suspend with this driver | **Not tested** |
-| Removal with `install.sh remove`, kernel update | Simulation only / **not tested** |
+| No charger: driver load, discharge refused, charger unplugged during a discharge and connected again | Passed |
+| Charger LED | Passed: green at the limit, amber while charging to 100% |
+| Suspend with this driver | Device suspend and resume passed (`pm_test`), without the charger. Real suspend **not tested** |
+| Upgrade with `install.sh`, boot images included | Passed on two kernels |
+| Removal with `install.sh` | Real DKMS on private directories, not yet on the running system |
 
 ## Development
 

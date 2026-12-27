@@ -81,6 +81,7 @@
 #define SMC_FLAG_WRITE		0x40
 
 #define CHARGER_ENABLE_KEY	"ACEN" /* r-w ui8, 0: ignore the charger */
+#define CHARGER_PRESENT_KEY	"ACIN" /* r-o, 0: no charger connected */
 #define DISCHARGE_MIN		50	/* percent */
 #define DISCHARGE_MAX		99	/* percent */
 #define DISCHARGE_MIN_UV	7200000	/* 3.6 V per cell, two cells */
@@ -89,7 +90,13 @@
 #define AUTO_MARGIN		3	/* percent above the limit */
 #define AUTO_DELAY		(2 * HZ)
 #define DISCHARGE_STALL		(20 * 60 * HZ)
+#define DISCHARGE_UNPLUGGED	(30 * HZ)	/* wait for the charger */
+#define DISCHARGE_STALE		(2 * 60 * HZ)	/* no reading changes */
+#define DISCHARGE_LAST_TRY	(5 * HZ)	/* at shutdown and unload */
 #define DISCHARGE_MAX_TIME	(12 * 60 * 60 * HZ)
+
+#define LED_FULL_KEY		"BFCL" /* r-w ui8, percent: LED turns green */
+#define LED_FULL_MARGIN		5	/* charging may stop below the limit */
 
 #define FANS_COUNT		"FNum" /* r-o ui8 */
 #define FANS_MANUAL		"FS! " /* r-w ui16 */
@@ -704,6 +711,7 @@ static int applesmc_probe(struct platform_device *dev)
 	return 0;
 }
 
+static void discharge_resume(void);
 static void auto_discharge_kick(void);
 
 /* Synchronize device with memorized backlight state */
@@ -711,6 +719,7 @@ static int applesmc_pm_resume(struct device *dev)
 {
 	if (smcreg.has_key_backlight)
 		applesmc_write_key(BACKLIGHT_KEY, backlight_state, 2);
+	discharge_resume();
 	auto_discharge_kick();
 	return 0;
 }
@@ -722,25 +731,27 @@ static int applesmc_pm_restore(struct device *dev)
 	return applesmc_pm_resume(dev);
 }
 
-static int discharge_stop(const char *reason);
+static int discharge_suspend(void);
+static void discharge_stop_final(const char *reason);
 static void auto_discharge_cancel(void);
 
 /* Never sleep or power off with the charger disabled. */
 static int applesmc_pm_suspend(struct device *dev)
 {
 	auto_discharge_cancel();
-	return discharge_stop("suspend");
+	return discharge_suspend();
 }
 
 static void applesmc_shutdown(struct platform_device *dev)
 {
 	auto_discharge_cancel();
-	discharge_stop("shutdown");
+	discharge_stop_final("shutdown");
 }
 
 static const struct dev_pm_ops applesmc_pm_ops = {
 	.suspend = applesmc_pm_suspend,
 	.freeze = applesmc_pm_suspend,
+	.thaw = applesmc_pm_resume,
 	.poweroff = applesmc_pm_suspend,
 	.resume = applesmc_pm_resume,
 	.restore = applesmc_pm_restore,
@@ -1377,6 +1388,12 @@ static ssize_t charge_limit_store(struct device *dev,
 
 /* --- forced discharge: begin --- */
 
+struct battery_state {
+	int charge;
+	int volt;
+	int temp;
+};
+
 /*
  * Forced discharge: with ACEN = 0 the SMC ignores the charger and the machine
  * runs on battery. The supervision lives here, not in user space, so that the
@@ -1385,8 +1402,11 @@ static ssize_t charge_limit_store(struct device *dev,
 static DEFINE_MUTEX(discharge_lock);	/* protects the variables below */
 static bool discharge_active;
 static bool discharge_stopping;		/* a stop failed, keep trying */
+static bool discharge_automatic;	/* started by the charge limit */
 static u8 discharge_target;
 static int discharge_last_charge;
+static struct battery_state discharge_last_state;
+static unsigned long discharge_stale;
 static unsigned long discharge_deadline;
 static unsigned long discharge_stall;
 
@@ -1422,29 +1442,43 @@ static int battery_get(struct power_supply *psy, enum power_supply_property psp,
 	return ret;
 }
 
-/* Returns NULL if discharging may go on, else the reason to stop. */
-static const char *discharge_check(int target, int *charge)
+/*
+ * Without a charger ACEN reads 0 and cannot be written. The SMC sets it to 1
+ * when the charger is connected. If unsure, assume that there is one.
+ */
+static bool charger_unplugged(void)
 {
-	int full, volt, temp;
+	u8 val;
+
+	return !applesmc_read_key(CHARGER_PRESENT_KEY, &val, 1) && !val;
+}
+
+/* Returns NULL if discharging may go on, else the reason to stop. */
+static const char *discharge_check(int target, struct battery_state *now)
+{
+	int full;
 	struct power_supply *psy;
 	int ret;
+
+	if (charger_unplugged())
+		return "charger not connected";
 
 	psy = power_supply_get_by_name("BAT0");
 	if (!psy)
 		return "battery not found";
-	ret = battery_get(psy, POWER_SUPPLY_PROP_CHARGE_NOW, charge) ?:
+	ret = battery_get(psy, POWER_SUPPLY_PROP_CHARGE_NOW, &now->charge) ?:
 	      battery_get(psy, POWER_SUPPLY_PROP_CHARGE_FULL, &full) ?:
-	      battery_get(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &volt) ?:
-	      battery_get(psy, POWER_SUPPLY_PROP_TEMP, &temp);
+	      battery_get(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &now->volt) ?:
+	      battery_get(psy, POWER_SUPPLY_PROP_TEMP, &now->temp);
 	power_supply_put(psy);
 
-	if (ret || *charge <= 0 || full <= 0)
+	if (ret || now->charge <= 0 || full <= 0)
 		return "battery not readable";
-	if (*charge <= full / 100 * target)
+	if (now->charge <= full / 100 * target)
 		return "target reached";
-	if (volt < DISCHARGE_MIN_UV)
+	if (now->volt < DISCHARGE_MIN_UV)
 		return "voltage too low";
-	if (temp >= DISCHARGE_MAX_TEMP)
+	if (now->temp >= DISCHARGE_MAX_TEMP)
 		return "battery too hot";
 	return NULL;
 }
@@ -1457,6 +1491,15 @@ static int discharge_stop_locked(const char *reason)
 	if (!discharge_active)
 		return 0;
 	ret = charger_enable(true);
+	if (ret && charger_unplugged()) {
+		/* not a fault: go on, and check when the charger is back */
+		if (!discharge_stopping)
+			pr_info("discharge stopped: %s\n", reason);
+		discharge_stopping = true;
+		mod_delayed_work(system_percpu_wq, &discharge_work,
+				 DISCHARGE_UNPLUGGED);
+		return 0;
+	}
 	if (ret) {
 		pr_err("discharge: cannot re-enable the charger (%d)\n", ret);
 		discharge_stopping = true;
@@ -1470,8 +1513,8 @@ static int discharge_stop_locked(const char *reason)
 
 static void discharge_work_fn(struct work_struct *work)
 {
+	struct battery_state now = {};
 	const char *reason;
-	int charge = 0;
 
 	mutex_lock(&discharge_lock);
 	if (!discharge_active)
@@ -1480,11 +1523,23 @@ static void discharge_work_fn(struct work_struct *work)
 	if (discharge_stopping)
 		reason = "retry";
 	else
-		reason = discharge_check(discharge_target, &charge);
-	if (!reason && charge < discharge_last_charge) {
-		discharge_last_charge = charge;
+		reason = discharge_check(discharge_target, &now);
+	if (!reason && now.charge < discharge_last_charge) {
+		discharge_last_charge = now.charge;
 		discharge_stall = jiffies + DISCHARGE_STALL;
 	}
+	/*
+	 * The sbs driver hides read errors and repeats the last values. On
+	 * battery something always moves: if nothing does, they are old.
+	 */
+	if (!reason && (now.charge != discharge_last_state.charge ||
+			now.volt != discharge_last_state.volt ||
+			now.temp != discharge_last_state.temp)) {
+		discharge_last_state = now;
+		discharge_stale = jiffies + DISCHARGE_STALE;
+	}
+	if (!reason && time_after(jiffies, discharge_stale))
+		reason = "battery readings do not change";
 	if (!reason && time_after(jiffies, discharge_stall))
 		reason = "charge is not going down";
 	if (!reason && time_after(jiffies, discharge_deadline))
@@ -1507,10 +1562,64 @@ static int discharge_stop(const char *reason)
 	return ret;
 }
 
-static int discharge_start(u8 target)
+/* Never sleep with a connected charger disabled. */
+static int discharge_suspend(void)
 {
+	int ret = discharge_stop("suspend");
+
+	/* without a charger the work may still be waiting for it */
+	if (!ret)
+		cancel_delayed_work_sync(&discharge_work);
+	return ret;
+}
+
+static void discharge_resume(void)
+{
+	mutex_lock(&discharge_lock);
+	if (discharge_active)
+		mod_delayed_work(system_percpu_wq, &discharge_work,
+				 DISCHARGE_POLL);
+	mutex_unlock(&discharge_lock);
+}
+
+/* For paths that cannot refuse to go on: insist for a while. */
+static void discharge_stop_final(const char *reason)
+{
+	unsigned long end = jiffies + DISCHARGE_LAST_TRY;
+
+	while (discharge_stop(reason)) {
+		if (time_after(jiffies, end)) {
+			pr_err("%s: the charger is still DISABLED\n", reason);
+			return;
+		}
+		msleep(200);
+	}
+}
+
+/* A previous session may have ended badly: bring the charger back. */
+static void discharge_recover(void)
+{
+	u8 val;
+
+	/* if the state cannot be read, assume the worst */
+	if (!applesmc_read_key(CHARGER_ENABLE_KEY, &val, 1) && val)
+		return;
+
+	/* always 0 without a charger: only make sure that it comes back */
+	if (!charger_unplugged())
+		pr_warn("charger disabled or unknown, enabling it\n");
+	mutex_lock(&discharge_lock);
+	discharge_active = true;
+	discharge_stopping = true;
+	if (discharge_stop_locked("recovery at load"))
+		schedule_delayed_work(&discharge_work, DISCHARGE_POLL);
+	mutex_unlock(&discharge_lock);
+}
+
+static int discharge_start(u8 target, bool automatic)
+{
+	struct battery_state now = {};
 	const char *reason;
-	int charge = 0;
 	int ret;
 
 	mutex_lock(&discharge_lock);
@@ -1519,7 +1628,7 @@ static int discharge_start(u8 target)
 		ret = -EBUSY;
 		goto out;
 	}
-	reason = discharge_check(target, &charge);
+	reason = discharge_check(target, &now);
 	if (reason) {
 		pr_info("discharge not started: %s\n", reason);
 		ret = discharge_stop_locked(reason);
@@ -1530,7 +1639,10 @@ static int discharge_start(u8 target)
 
 	/* supervision first, then the charger */
 	discharge_target = target;
-	discharge_last_charge = charge;
+	discharge_automatic = automatic;
+	discharge_last_charge = now.charge;
+	discharge_last_state = now;
+	discharge_stale = jiffies + DISCHARGE_STALE;
 	discharge_stall = jiffies + DISCHARGE_STALL;
 	discharge_deadline = jiffies + DISCHARGE_MAX_TIME;
 	discharge_active = true;
@@ -1571,13 +1683,16 @@ static ssize_t discharge_to_store(struct device *dev,
 	ret = kstrtou8(buf, 10, &target);
 	if (ret)
 		return ret;
-	if (!target)
+	if (!target) {
 		/* write it anyway: 0 must always bring the charger back */
 		ret = discharge_stop("requested") ?: charger_enable(true);
-	else if (target < DISCHARGE_MIN || target > DISCHARGE_MAX)
+		if (ret && charger_unplugged())
+			ret = 0;
+	} else if (target < DISCHARGE_MIN || target > DISCHARGE_MAX) {
 		ret = -EINVAL;
-	else
-		ret = discharge_start(target);
+	} else {
+		ret = discharge_start(target, false);
+	}
 	return ret ? ret : count;
 }
 
@@ -1592,25 +1707,66 @@ MODULE_PARM_DESC(auto_discharge,
 		 "Discharge to the charge limit when the battery is above it");
 
 static bool has_discharge;
+static bool has_led;
+
+/*
+ * The LED of the charger turns green at its own threshold, 100 by default, so
+ * with a limit it would stay amber for ever. Cosmetic: a failure is only
+ * logged.
+ */
+static void led_follow_limit(u8 limit)
+{
+	u8 val = limit, check;
+
+	if (!has_led || limit < CHARGE_LIMIT_MIN || limit > CHARGE_LIMIT_MAX)
+		return;
+	if (limit < CHARGE_LIMIT_MAX)
+		val -= LED_FULL_MARGIN;
+
+	if (!applesmc_read_key(LED_FULL_KEY, &check, 1) && check == val)
+		return;
+	if (!applesmc_write_key(LED_FULL_KEY, &val, 1)) {
+		msleep(20);
+		if (!applesmc_read_key(LED_FULL_KEY, &check, 1) && check == val)
+			return;
+	}
+	pr_warn("charger LED: threshold %u%% not accepted\n", val);
+}
 
 static void auto_work_fn(struct work_struct *work)
 {
-	int charge;
+	struct battery_state now;
+	bool outdated;
 	u8 limit;
 
-	if (charge_limit_get(&limit))
+	if (charge_limit_get(&limit)) {
+		/* a discharge may have to stop: try again */
+		auto_discharge_kick();
 		return;
+	}
 
 	if (limit >= CHARGE_LIMIT_MAX) {
 		discharge_stop("no limit");
+		led_follow_limit(limit);
 		return;
 	}
+
+	/* the limit has changed: the old target no longer applies */
+	mutex_lock(&discharge_lock);
+	outdated = discharge_active && discharge_automatic &&
+		   discharge_target != limit;
+	mutex_unlock(&discharge_lock);
+	if (outdated)
+		discharge_stop("limit changed");
 
 	/* the margin avoids a discharge for every small difference */
 	if (READ_ONCE(auto_discharge) && limit >= DISCHARGE_MIN &&
 	    limit + AUTO_MARGIN <= DISCHARGE_MAX &&
-	    !discharge_check(limit + AUTO_MARGIN, &charge))
-		discharge_start(limit);
+	    !discharge_check(limit + AUTO_MARGIN, &now))
+		discharge_start(limit, true);
+
+	/* last: the charger comes before the LED */
+	led_follow_limit(limit);
 }
 
 static DECLARE_DELAYED_WORK(auto_work, auto_work_fn);
@@ -1645,9 +1801,11 @@ static int battery_ext_get(struct power_supply *psy,
 	int ret;
 
 	ret = charge_limit_get(&limit);
-	if (!ret)
-		val->intval = limit;
-	return ret;
+	/* any other error would make the kernel drop the whole uevent */
+	if (ret)
+		return -ENODATA;
+	val->intval = limit;
+	return 0;
 }
 
 static int battery_ext_set(struct power_supply *psy,
@@ -1767,7 +1925,6 @@ static bool applesmc_key_is_rw_u8(const char *key)
 /* Optional features: a failure here must never stop the driver. */
 static void applesmc_create_charge_limit(void)
 {
-	u8 val;
 	int ret;
 
 	if (!dmi_match(DMI_PRODUCT_NAME, CHARGE_LIMIT_MODEL))
@@ -1782,12 +1939,7 @@ static void applesmc_create_charge_limit(void)
 	}
 
 	if (applesmc_key_is_rw_u8(CHARGER_ENABLE_KEY)) {
-		/* a previous session may have ended badly */
-		if (!applesmc_read_key(CHARGER_ENABLE_KEY, &val, 1) && !val) {
-			pr_warn("charger was disabled, enabling it\n");
-			if (charger_enable(true))
-				pr_err("cannot enable the charger\n");
-		}
+		discharge_recover();
 		ret = device_create_file(&pdev->dev, &dev_attr_discharge_to);
 		if (ret)
 			pr_warn("discharge: cannot create file (%d)\n", ret);
@@ -1795,11 +1947,16 @@ static void applesmc_create_charge_limit(void)
 			has_discharge = true;
 	}
 
+	/* auto_work, which sets it, runs only with has_discharge */
+	has_led = has_charge_limit && has_discharge &&
+		  applesmc_key_is_rw_u8(LED_FULL_KEY);
+
 	if (has_charge_limit)
 		battery_ext_init();
 
-	pr_info("charge limit: %s, discharge: %s\n",
-		str_yes_no(has_charge_limit), str_yes_no(has_discharge));
+	pr_info("charge limit: %s, discharge: %s, LED: %s\n",
+		str_yes_no(has_charge_limit), str_yes_no(has_discharge),
+		str_yes_no(has_led));
 }
 
 static void applesmc_release_charge_limit(void)
@@ -1814,10 +1971,11 @@ static void applesmc_release_charge_limit(void)
 	if (has_discharge) {
 		device_remove_file(&pdev->dev, &dev_attr_discharge_to);
 		has_discharge = false;
-		auto_discharge_cancel();
-		discharge_stop("driver unload");
-		cancel_delayed_work_sync(&discharge_work);
 	}
+	/* a recovery may be running even without the file */
+	auto_discharge_cancel();
+	discharge_stop_final("driver unload");
+	cancel_delayed_work_sync(&discharge_work);
 }
 
 static int applesmc_dmi_match(const struct dmi_system_id *id)

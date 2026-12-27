@@ -1,0 +1,81 @@
+--- a/drivers/hwmon/applesmc.c
++++ b/drivers/hwmon/applesmc.c
+@@ -95,6 +95,9 @@
+ #define DISCHARGE_LAST_TRY	(5 * HZ)	/* at shutdown and unload */
+ #define DISCHARGE_MAX_TIME	(12 * 60 * 60 * HZ)
+ 
++#define LED_FULL_KEY		"BFCL" /* r-w ui8, percent: LED turns green */
++#define LED_FULL_MARGIN		5	/* charging may stop below the limit */
++
+ #define FANS_COUNT		"FNum" /* r-o ui8 */
+ #define FANS_MANUAL		"FS! " /* r-w ui16 */
+ #define FAN_ID_FMT		"F%dID" /* r-o char[16] */
+@@ -1704,6 +1707,31 @@
+ 		 "Discharge to the charge limit when the battery is above it");
+ 
+ static bool has_discharge;
++static bool has_led;
++
++/*
++ * The LED of the charger turns green at its own threshold, 100 by default, so
++ * with a limit it would stay amber for ever. Cosmetic: a failure is only
++ * logged.
++ */
++static void led_follow_limit(u8 limit)
++{
++	u8 val = limit, check;
++
++	if (!has_led || limit < CHARGE_LIMIT_MIN || limit > CHARGE_LIMIT_MAX)
++		return;
++	if (limit < CHARGE_LIMIT_MAX)
++		val -= LED_FULL_MARGIN;
++
++	if (!applesmc_read_key(LED_FULL_KEY, &check, 1) && check == val)
++		return;
++	if (!applesmc_write_key(LED_FULL_KEY, &val, 1)) {
++		msleep(20);
++		if (!applesmc_read_key(LED_FULL_KEY, &check, 1) && check == val)
++			return;
++	}
++	pr_warn("charger LED: threshold %u%% not accepted\n", val);
++}
+ 
+ static void auto_work_fn(struct work_struct *work)
+ {
+@@ -1719,6 +1747,7 @@
+ 
+ 	if (limit >= CHARGE_LIMIT_MAX) {
+ 		discharge_stop("no limit");
++		led_follow_limit(limit);
+ 		return;
+ 	}
+ 
+@@ -1735,6 +1764,9 @@
+ 	    limit + AUTO_MARGIN <= DISCHARGE_MAX &&
+ 	    !discharge_check(limit + AUTO_MARGIN, &now))
+ 		discharge_start(limit, true);
++
++	/* last: the charger comes before the LED */
++	led_follow_limit(limit);
+ }
+ 
+ static DECLARE_DELAYED_WORK(auto_work, auto_work_fn);
+@@ -1915,11 +1947,16 @@
+ 			has_discharge = true;
+ 	}
+ 
++	/* auto_work, which sets it, runs only with has_discharge */
++	has_led = has_charge_limit && has_discharge &&
++		  applesmc_key_is_rw_u8(LED_FULL_KEY);
++
+ 	if (has_charge_limit)
+ 		battery_ext_init();
+ 
+-	pr_info("charge limit: %s, discharge: %s\n",
+-		str_yes_no(has_charge_limit), str_yes_no(has_discharge));
++	pr_info("charge limit: %s, discharge: %s, LED: %s\n",
++		str_yes_no(has_charge_limit), str_yes_no(has_discharge),
++		str_yes_no(has_led));
+ }
+ 
+ static void applesmc_release_charge_limit(void)
