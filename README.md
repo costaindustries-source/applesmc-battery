@@ -112,7 +112,7 @@ One MacBookAir7,2, Ubuntu 26.04, kernels 7.0.0-48 and 7.0.0-56.
 | Automatic discharge | Simulation only |
 | No charger: driver load, discharge refused, charger unplugged during a discharge and connected again | Passed |
 | Charger LED | Passed: green at the limit, amber while charging to 100% |
-| Suspend with this driver | Device suspend and resume passed (`pm_test`), without the charger. Real suspend **not tested** |
+| Suspend with this driver | Passed: real S3 suspend for 3 minutes, plugged in; limit and charge unchanged. Without the charger only device suspend and resume (`pm_test`). Hours of sleep, or suspend during a discharge: **not tested** |
 | Upgrade with `install.sh`, boot images included | Passed on two kernels |
 | Removal with `install.sh` | Real DKMS on private directories, not yet on the running system |
 
