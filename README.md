@@ -92,6 +92,11 @@ When it loads, it brings back a charger that was left disabled.
 Without a charger connected none of this applies: the SMC reports it as disabled
 and turns it on again by itself when it is connected (measured on one Mac).
 
+**The percentage may be wrong.** `discharge_to` relies on the battery's own gauge.
+On the test Mac, whose gauge reports more capacity than the design value, it fell
+by about 450 mAh while about 35 mAh were used. The voltage and temperature
+safeguards do not depend on it.
+
 **Known risk:** if the whole system freezes during a discharge, the driver cannot
 re-enable the charger. Whether a forced power-off resets it is not known.
 
@@ -102,11 +107,11 @@ One MacBookAir7,2, Ubuntu 26.04, kernels 7.0.0-48 and 7.0.0-56.
 | | Result |
 |---|---|
 | Set the limit, read it back | Passed |
-| Charging stops with the limit set | Passed, but the stop point did not match the percentage reported by the battery (85.6% with limit 90) |
+| Charging stops with the limit set | Passed, but the stop point did not match the percentage reported by the battery (85.6% with limit 90; 75.6% with limit 80 after a discharge) |
 | Limit kept after reboot, power-off, suspend | Passed with the stock driver loaded |
 | GNOME option: preserve and maximum charge | Passed |
 | DKMS install, reboot, automatic rebuild for a 7.0 kernel update | Passed |
-| Forced discharge | Works. A longer run stopped early through the low-voltage safeguard, so reaching a target has **not** been observed |
+| Forced discharge | Passed: stopped at a 76% target after one minute, and the charger came back. Two longer runs (13 and 37 minutes) were ended by the low-voltage safeguard before their target |
 | Driver unloaded during a discharge | Passed, the charger came back |
 | Recovery from SMC errors, or from a charger found disabled at load | Simulation only |
 | Automatic discharge | Simulation only |
